@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import date_diff
+from frappe.utils import date_diff, getdate, nowdate
 
 # Document names (Employee Document.document_name) tracked by the checks below.
 CPR_DOCUMENT_NAME = "CPR"
@@ -103,3 +103,28 @@ def before_save(doc, method):
 	calculate_years_of_service(doc)
 	warn_if_cpr_document_missing(doc)
 	warn_if_nhra_document_missing(doc)
+
+
+def mark_relieved_employees_as_inactive():
+	"""Mark employees Inactive after their relieving day to exclude them from payroll selection."""
+	today = getdate(nowdate())
+	employees = frappe.get_all(
+		"Employee",
+		filters={"status": "Active", "relieving_date": ["<", today]},
+		pluck="name",
+	)
+	for employee in employees:
+		frappe.db.savepoint("relieve_employee")
+		try:
+			doc = frappe.get_doc("Employee", employee)
+			# Recheck in case HR changed the employee after the initial query.
+			if doc.status != "Active" or not doc.relieving_date or getdate(doc.relieving_date) >= today:
+				continue
+			doc.status = "Inactive"
+			doc.save(ignore_permissions=True)
+		except Exception:
+			frappe.db.rollback(save_point="relieve_employee")
+			frappe.log_error(
+				title=f"Could not mark employee {employee} as Inactive",
+				message=frappe.get_traceback(),
+			)
