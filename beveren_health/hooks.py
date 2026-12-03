@@ -319,6 +319,7 @@ doc_events = {
 
 scheduler_events = {
 	"daily": [
+		"beveren_health.beveren_health.customize.employee.mark_relieved_employees_as_inactive",
 		"beveren_health.beveren_health.utils.expiry_movement.move_expired_batches_to_expiry_warehouse",
 		# Employee document expiry reminder: from 90 days before the expiry date,
 		# repeating every 10 days, sent to the HR Manager role.
