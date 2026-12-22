@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Beveren Software and contributors
 # For license information, please see license.txt
 
+import json
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -24,6 +26,12 @@ def _is_stock_document_out(row):
 
 
 class DispensingLot(Document):
+	def _sync_autoname_field(self):
+		# The original serial names the document, but the barcode can be retired
+		# after delivery/counting and reused by the replacement physical lot.
+		# Frappe's default would silently restore it from the old document name.
+		pass
+
 	def validate(self):
 		self.set_stock_uom_from_item()
 		self.validate_batch_item()
@@ -72,7 +80,7 @@ class DispensingLot(Document):
 			elif row.transaction_type == "Out":
 				issued += qty
 
-		self.remaining_qty = flt(self.initial_qty) - issued + returned - transferred
+		self.remaining_qty = flt(flt(self.initial_qty) - issued + returned - transferred, 6)
 
 		if self.remaining_qty < 0:
 			lot_label = self.name or _("New Dispensing Lot")
@@ -95,6 +103,8 @@ class DispensingLot(Document):
 			)
 
 	def set_status(self):
+		if self.uom == "UNIT" and 0 < flt(self.remaining_qty, 6) < 0.05:
+			self.remaining_qty = 0
 		if flt(self.remaining_qty) <= 0 and flt(self.initial_qty) > 0:
 			self.remaining_qty = 0
 			if self._zeroed_by_stock_document():
@@ -171,16 +181,19 @@ class DispensingLot(Document):
 
 		returned = 0
 		for row in self.transactions:
-			if row.transaction_type != "In":
-				continue
 			if row.uom == self.stock_uom:
+				if row.transaction_type == "Out" and row.reference_doctype in DISPENSING_LOT_SALE_DOCTYPES:
+					returned = 0
 				continue
 			qty = flt(row.qty)
 			if qty <= 0:
 				continue
-			if self._return_reference_was_cancelled(row):
-				continue
-			returned += qty
+			# Only customer returns add units after a pack sale. A reconciliation
+			# receipt must not resurrect the pack; later issues/counts consume returns.
+			if row.transaction_type == "In" and row.reference_doctype in DISPENSING_LOT_SALE_DOCTYPES:
+				returned += qty
+			elif row.transaction_type == "Out":
+				returned = max(0, returned - qty)
 
 		return returned
 
@@ -205,6 +218,15 @@ class DispensingLot(Document):
 			return
 		if self.name and not (self.name or "").startswith("DL-"):
 			self.serial_no = self.name
+			return
+		for transaction in self.transactions:
+			remarks = transaction.remarks or ""
+			prefix = "Lot stock movement: "
+			if remarks.startswith(prefix):
+				metadata = json.loads(remarks[len(prefix):])
+				if metadata.get("created_serial"):
+					self.serial_no = metadata["created_serial"]
+					return
 
 	def _has_net_issue(self):
 		issued = 0

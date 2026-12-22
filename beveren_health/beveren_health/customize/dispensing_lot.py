@@ -717,6 +717,9 @@ def _split_lot_was_used(lot, doc):
 
 def validate_stock_document_dispensing_lots(doc, method=None):
 	"""Require dispensing lot on lines when Item.custom_has_dispense_lot is set."""
+	if doc.doctype == "Stock Reconciliation":
+		# A physical count can create fresh lots without scanning existing ones.
+		return
 	if not is_dispensing_lot_validation_enabled(doc.doctype):
 		return
 
@@ -758,13 +761,7 @@ def _stock_entry_line_needs_dispensing_lot(doc, row):
 
 def validate_stock_entry_dispensing_lots(doc, method=None):
 	"""Require lots on flagged items; validate the quantity each lot moves on transfer."""
-	if is_dispensing_lot_validation_enabled("Stock Entry"):
-		for row in doc.get("items") or []:
-			if not row.item_code:
-				continue
-			if _stock_entry_line_needs_dispensing_lot(doc, row):
-				validate_row_has_dispensing_lot(row, row_label=_("row {0}").format(row.idx))
-
+	# Unselected rows are allocated from the posted batch FIFO at submission.
 	if not _is_material_transfer_stock_entry(doc):
 		return
 
@@ -788,7 +785,7 @@ def validate_stock_entry_dispensing_lots(doc, method=None):
 					).format(row.idx, lot.name, serial, lot.warehouse, source_wh)
 				)
 
-			_validate_lot_eligible_for_transfer(lot, serial, _transfer_qty_for_serial(row, serial))
+			_validate_lot_eligible_for_transfer(lot, serial)
 
 
 # ─── Zeroed batches ──────────────────────────────────────────────────────────────
@@ -1016,6 +1013,15 @@ def create_dispensing_lots_on_submit(doc, method=None):
 	A Stock Reconciliation line that counts a batch down to zero does the opposite: the
 	lots of that batch are counted down too and go Inactive.
 	"""
+	if doc.doctype in ("Stock Entry", "Stock Reconciliation"):
+		from beveren_health.beveren_health.customize import lot_stock_movement
+
+		if doc.doctype == "Stock Reconciliation":
+			lot_stock_movement.process_reconciliation(doc)
+		else:
+			lot_stock_movement.process_stock_entry(doc)
+		return
+
 	config = STOCK_DOC_CONFIG.get(doc.doctype)
 	if not config:
 		return
@@ -1759,6 +1765,12 @@ def reverse_stock_document_dispensing_lots(doc, method=None):
 
 	Material Transfer cancel only moves warehouse back to the source (no Out/In).
 	"""
+	from beveren_health.beveren_health.customize import lot_stock_movement
+
+	if any(lot_stock_movement._metadata(t) for t in lot_stock_movement._transactions(doc)):
+		lot_stock_movement.reverse_movements(doc)
+		return
+
 	if _is_material_transfer_stock_entry(doc):
 		_reverse_material_transfer_dispensing_lots(doc)
 		return
@@ -2003,19 +2015,25 @@ def _get_lot_docs(lot_names, validate_exists=False):
 	for lot_name in lot_names:
 		if validate_exists and not frappe.db.exists("Dispensing Lot", lot_name):
 			frappe.throw(_("Dispensing Lot {0} does not exist").format(lot_name))
-		lots.append(frappe.get_doc("Dispensing Lot", lot_name))
+		lots.append(frappe.get_doc("Dispensing Lot", lot_name, for_update=True))
 	return lots
 
 
-def _recorded_lot_transaction(lot, reference_doctype, reference_name, transaction_type):
+def _recorded_lot_transaction(lot, reference_doctype, reference_name, transaction_type, row_name=None):
 	"""(uom, qty) already posted on this lot for a reference."""
 	qty = 0
 	uom = None
+	row_tag = f"[row:{row_name}]" if row_name else None
+	tagged = row_tag and any(
+		r.reference_doctype == reference_doctype and r.reference_name == reference_name
+		and "[row:" in (r.remarks or "") for r in lot.transactions
+	)
 	for row in lot.transactions:
 		if (
 			row.reference_doctype == reference_doctype
 			and row.reference_name == reference_name
 			and row.transaction_type == transaction_type
+			and (not tagged or row_tag in (row.remarks or ""))
 		):
 			qty += flt(row.qty)
 			uom = uom or row.uom
@@ -2044,7 +2062,7 @@ def apply_sales_invoice_to_dispensing_lot(
 
 		transaction_type = "In" if is_return else "Out"
 
-		if _lot_has_reference_transaction(lot, reference_doctype, reference_name, transaction_type):
+		if _recorded_lot_transaction(lot, reference_doctype, reference_name, transaction_type, item_row.name)[1]:
 			continue
 
 		# Hospital flow: DN already consumed the lot; skip when SI is billed from that DN.
@@ -2067,9 +2085,9 @@ def apply_sales_invoice_to_dispensing_lot(
 			reference_doctype=reference_doctype,
 			reference_name=reference_name,
 			posting_date=posting_date,
-			remarks=_("Return {0} {1}").format(reference_doctype, reference_name)
+			remarks=(_("Return {0} {1}").format(reference_doctype, reference_name)
 			if is_return
-			else _("{0} {1}").format(reference_doctype, reference_name),
+			else _("{0} {1}").format(reference_doctype, reference_name)) + f" [row:{item_row.name}]",
 		)
 
 
@@ -2082,8 +2100,6 @@ def validate_sales_invoice_dispensing_lots(doc):
 	if not cint(doc.get("update_stock")):
 		return
 
-	require_lot = is_dispensing_lot_validation_enabled("Sales Invoice")
-
 	for row in doc.items:
 		if not row.item_code:
 			continue
@@ -2095,11 +2111,6 @@ def validate_sales_invoice_dispensing_lots(doc):
 		lot_names = _resolve_dispensing_lot_names_from_si_row(
 			row, reference_doctype=doc.doctype, reference_name=doc.name
 		)
-
-		if require_lot and item_requires_dispensing_lot(row.item_code) and not lot_names:
-			frappe.throw(
-				_("Dispensing Lot is required for Item {0} in row {1}.").format(row.item_code, row.idx)
-			)
 
 		if not lot_names:
 			continue
@@ -2158,6 +2169,9 @@ def process_sales_invoice_dispensing_lots(doc, is_return=False):
 		if not _resolve_dispensing_lot_names_from_si_row(
 			row, reference_doctype=doc.doctype, reference_name=doc.name
 		):
+			from beveren_health.beveren_health.customize.lot_stock_movement import process_unselected_sales_row
+
+			process_unselected_sales_row(doc, row)
 			continue
 
 		apply_sales_invoice_to_dispensing_lot(
@@ -2173,6 +2187,9 @@ def reverse_sales_invoice_dispensing_lots(doc):
 	"""On cancel, post opposite transactions if not already reversed."""
 	if doc.doctype == "Sales Invoice" and not cint(doc.get("update_stock")):
 		return
+	from beveren_health.beveren_health.customize.lot_stock_movement import reverse_movements
+
+	reverse_movements(doc)
 
 	is_return = doc.get("is_return")
 	for row in doc.items:
@@ -2190,15 +2207,15 @@ def reverse_sales_invoice_dispensing_lots(doc):
 			original_type = "In" if is_return else "Out"
 			reverse_type = "Out" if is_return else "In"
 
-			if not _lot_has_reference_transaction(lot, doc.doctype, doc.name, original_type):
+			if not _recorded_lot_transaction(lot, doc.doctype, doc.name, original_type, row.name)[1]:
 				continue
 
-			if _lot_has_reference_transaction(lot, doc.doctype, doc.name, reverse_type):
+			if _recorded_lot_transaction(lot, doc.doctype, doc.name, reverse_type, row.name)[1]:
 				continue
 
 			# Mirror what was posted: re-splitting now would give a different share
 			# per lot, because the original transaction already moved remaining_qty.
-			issue_uom, issue_qty = _recorded_lot_transaction(lot, doc.doctype, doc.name, original_type)
+			issue_uom, issue_qty = _recorded_lot_transaction(lot, doc.doctype, doc.name, original_type, row.name)
 			if not issue_qty:
 				issue_uom, issue_qty = compute_issue_from_sales_item(sale_row, lot)
 			if not issue_qty:
@@ -2212,7 +2229,7 @@ def reverse_sales_invoice_dispensing_lots(doc):
 				reference_doctype=doc.doctype,
 				reference_name=doc.name,
 				posting_date=doc.posting_date or frappe.utils.today(),
-				remarks=_("Cancelled {0}").format(doc.name),
+				remarks=_("Cancelled {0}").format(doc.name) + f" [row:{row.name}]",
 			)
 
 
@@ -2221,8 +2238,6 @@ def validate_delivery_note_dispensing_lots(doc, method=None):
 	if doc.get("is_return"):
 		return
 
-	require_lot = is_dispensing_lot_validation_enabled("Delivery Note")
-
 	for row in doc.items:
 		if not row.item_code:
 			continue
@@ -2230,11 +2245,6 @@ def validate_delivery_note_dispensing_lots(doc, method=None):
 		lot_names = _resolve_dispensing_lot_names_from_si_row(
 			row, reference_doctype=doc.doctype, reference_name=doc.name
 		)
-
-		if require_lot and item_requires_dispensing_lot(row.item_code) and not lot_names:
-			frappe.throw(
-				_("Dispensing Lot is required for Item {0} in row {1}.").format(row.item_code, row.idx)
-			)
 
 		if not lot_names:
 			continue
