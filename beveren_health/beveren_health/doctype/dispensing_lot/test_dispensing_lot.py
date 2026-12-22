@@ -188,6 +188,27 @@ class TestDispensingLot(UnitTestCase):
 		self.assertEqual(lot.status, "Delivered")
 		self.assertIsNone(lot.serial_no)
 
+	def test_pack_sale_after_reconciliation_does_not_resurrect_units(self):
+		lot = self._lot_after_transactions([
+			{"transaction_type": "Out", "qty": 30, "uom": "UNIT",
+			 "reference_doctype": "Stock Reconciliation", "reference_name": "COUNT-OUT"},
+			{"transaction_type": "In", "qty": 30, "uom": "UNIT",
+			 "reference_doctype": "Stock Reconciliation", "reference_name": "COUNT-IN"},
+			{"transaction_type": "Out", "qty": 1, "uom": "Pack",
+			 "reference_doctype": "Sales Invoice", "reference_name": "SALE"},
+		], initial_qty=30)
+		self.assertEqual(lot.remaining_qty, 0)
+		self.assertEqual(lot.status, "Delivered")
+
+	def test_small_balance_closes_but_quarter_and_half_units_remain(self):
+		for remaining in (0.049, 0.05, 0.25, 0.5):
+			lot = self._lot_after_transactions([
+				{"transaction_type": "Out", "qty": 30 - remaining, "uom": "UNIT",
+				 "reference_doctype": "Sales Invoice", "reference_name": "SALE"},
+			], initial_qty=30)
+			self.assertAlmostEqual(lot.remaining_qty, 0 if remaining < 0.05 else remaining)
+			self.assertEqual(lot.status, "Delivered" if remaining < 0.05 else "Partially Sold")
+
 	def test_full_pack_sale_beats_a_later_receipt_cancellation(self):
 		# The customer already took the pack: cancelling the receipt afterwards does not
 		# make the lot dispensable again.
