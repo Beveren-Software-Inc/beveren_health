@@ -1,0 +1,10 @@
+{
+ "doctype": "Page",
+ "name": "dispensing-lot-cleanup",
+ "page_name": "dispensing-lot-cleanup",
+ "module": "Beveren Health",
+ "title": "Dispensing Lot Cleanup",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [{"role": "System Manager"}]
+}

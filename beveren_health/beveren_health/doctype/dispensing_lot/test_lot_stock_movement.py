@@ -193,6 +193,42 @@ class TestLotStockMovement(unittest.TestCase):
 		self.assertEqual(frappe.get_doc("Dispensing Lot", old.name).warehouse, self.warehouses[0])
 		self.assertEqual(frappe.get_doc("Dispensing Lot", selected.name).warehouse, self.warehouses[1])
 
+	def set_unit_factor(self, factor):
+		row = next(row for row in self.item.uoms if row.uom == "UNIT")
+		frappe.db.set_value("UOM Conversion Detail", row.name, "conversion_factor", factor)
+		frappe.clear_document_cache("Item", self.item.name)
+		self.addCleanup(frappe.clear_document_cache, "Item", self.item.name)
+
+	def test_rounded_unit_factor_keeps_whole_pack_quantities(self):
+		for factor, pack_size in ((0.033333333, 30), (0.035714286, 28), (0.000833333, 1200)):
+			with self.subTest(pack_size=pack_size):
+				self.set_unit_factor(factor)
+				self.assertEqual(lots.get_pack_size_and_uom(self.item.name), (pack_size, "UNIT"))
+				for packs in (1, 7, 100):
+					self.assertEqual(lots.stock_qty_to_dispensing_qty(packs, self.item.name), packs * pack_size)
+				self.assertEqual(lots.stock_qty_to_dispensing_qty(factor, self.item.name), 1)
+		# A factor that is not a rounded 1/n is left alone.
+		self.set_unit_factor(0.4)
+		self.assertEqual(lots.stock_qty_to_dispensing_qty(1, self.item.name), 2.5)
+
+	def test_whole_pack_transfer_with_rounded_unit_factor(self):
+		self.set_unit_factor(0.033333333)
+		stock = [self.lot(str(index), qty=30) for index in range(9)]
+		for scanned in (True, False):
+			with self.subTest(scanned=scanned):
+				frappe.db.savepoint("pack_transfer")
+				values = {"custom_dispensing_lot": "\n".join(lot.name for lot in stock[:7])} if scanned else {}
+				doc = self.doc(**values)
+				with patch.object(movement, "_movements", return_value={
+					(self.warehouses[0], self.batch.name): -7,
+					(self.warehouses[1], self.batch.name): 7,
+				}):
+					movement.process_stock_entry(doc)
+				# Exact: no sliver may be taken from an eighth lot.
+				self.assertEqual(self.total(self.warehouses[0]), 60)
+				self.assertEqual(self.total(self.warehouses[1]), 210)
+				frappe.db.rollback(save_point="pack_transfer")
+
 	def test_real_sales_invoice_delivery_note_and_billing_only_invoice(self):
 		self.entry(to_warehouse=self.warehouses[0], qty=3, rate=1)
 		customer = frappe.get_doc({"doctype": "Customer", "customer_name": self.token,

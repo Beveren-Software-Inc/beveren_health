@@ -109,6 +109,15 @@ def _get_unit_conversion_factor(item):
 	return 1.0
 
 
+def _units_per_pack(cf):
+	"""Undo the 9-decimal rounding of a stored factor: 1 / 0.033333333 is a pack of 30."""
+	size = 1 / cf
+	whole = round(size)
+	if whole and abs(cf - 1 / whole) < 1e-9:
+		return whole
+	return size
+
+
 def get_pack_size_and_uom(item_code):
 	"""Return (pack_size in dispensing UOM, dispensing_uom) for one physical pack."""
 	item = frappe.get_cached_doc("Item", item_code)
@@ -118,7 +127,7 @@ def get_pack_size_and_uom(item_code):
 		cf = _get_unit_conversion_factor(item)
 		if cf >= 1:
 			return cf, DISPENSING_UOM
-		return flt(1 / cf, 6), DISPENSING_UOM
+		return flt(_units_per_pack(cf), 6), DISPENSING_UOM
 
 	# No UNIT: dispensing qty is the stock qty itself (no conversion / no pack-size default).
 	return 1, stock_uom
@@ -134,7 +143,7 @@ def stock_qty_to_dispensing_qty(stock_qty, item_code):
 	cf = _get_unit_conversion_factor(item)
 	if cf == 1:
 		return flt(stock_qty, 6)
-	return flt(flt(stock_qty) / cf, 6)
+	return flt(flt(stock_qty) * _units_per_pack(cf), 6)
 
 
 def round_dispensing_qty(qty):
